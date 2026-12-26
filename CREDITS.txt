@@ -1,0 +1,16 @@
+Wi-Fi Picker 1.0
+
+Shows every router on your saved Wi-Fi networks and connects you to the
+exact one you choose.
+
+Created by
+  Numan Jafar
+  LinkedIn: https://www.linkedin.com/in/numan-jafar/
+  GitHub:   https://github.com/NumanJafar0
+
+Built with
+  Python                      https://www.python.org
+  Qt for Python (PySide6)     https://www.qt.io/qt-for-python   (LGPL v3)
+  PyInstaller                 https://pyinstaller.org
+
+The speed test downloads data from Cloudflare (speed.cloudflare.com).
