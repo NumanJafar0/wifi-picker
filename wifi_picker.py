@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections import deque
 
 from PySide6.QtCore import QObject, QPointF, QRect, QSettings, Qt, QTimer, QUrl, Signal
@@ -54,10 +55,7 @@ BssEntry = struct(
     rssi=I32, quality=U32, in_reg=U8, beacon=U16, ts=U64, host_ts=U64,
     capability=U16, freq_khz=U32, rate_len=U32, rates=U16 * 126,
     ie_offset=U32, ie_size=U32)
-Network = struct(
-    "Network", profile=WName, ssid=Ssid, bss_type=U32, bssids=U32,
-    connectable=U32, reason=U32, phy_count=U32, phys=U32 * 8, more_phys=U32,
-    quality=U32, secured=U32, auth=U32, cipher=U32, flags=U32, reserved=U32)
+Profile = struct("Profile", name=WName, flags=U32)
 Connection = struct(
     "Connection", state=U32, mode=U32, profile=WName, ssid=Ssid, bss_type=U32,
     bssid=Mac, phy_type=U32, phy_index=U32, quality=U32, rx=U32, tx=U32,
@@ -76,6 +74,12 @@ class WifiError(Exception):
     pass
 
 
+class RouterChanged(WifiError):
+    def __init__(self):
+        super().__init__("Windows switched routers during the test, "
+                         "so the result was not saved.")
+
+
 # ------------------------------------------------------------ pure helper logic
 def wide(arr):
     return bytes(arr).decode("utf-16-le", "replace").split("\0")[0]
@@ -83,6 +87,16 @@ def wide(arr):
 
 def ssid_text(s):
     return bytes(s.raw[:min(s.length, 32)]).decode("utf-8", "replace").strip("\0")
+
+
+def profile_ssids(xml):
+    """The real network names (as bytes) in a saved profile, which may have another name."""
+    found = []
+    for ssid in ET.fromstring(xml).iterfind(".//{*}SSIDConfig/{*}SSID"):
+        code, name = ssid.findtext("{*}hex"), ssid.findtext("{*}name")
+        if code or name:
+            found.append(bytes.fromhex(code) if code else name.encode("utf-8"))
+    return found
 
 
 def mac_text(mac):
@@ -146,7 +160,8 @@ class Wifi:
             "WlanEnumInterfaces": [H, P, P],
             "WlanScan": [H, P, P, P, P],
             "WlanGetNetworkBssList": [H, P, P, U32, U32, P, P],
-            "WlanGetAvailableNetworkList": [H, P, U32, P, P],
+            "WlanGetProfileList": [H, P, P, P],
+            "WlanGetProfile": [H, P, C.c_wchar_p, P, P, P, P],
             "WlanQueryInterface": [H, P, U32, P, P, P, P],
             "WlanConnect": [H, P, P, P],
         }
@@ -156,6 +171,9 @@ class Wifi:
         self.api.WlanFreeMemory.argtypes = [P]
         self.api.WlanFreeMemory.restype = None
 
+        self.saved = {}  # profile name -> its SSIDs
+        self.absent = {}  # profile name -> when it first went missing
+        self.lock = threading.Lock()
         self.handle = C.c_void_p()
         version = U32()
         self.check(self.api.WlanOpenHandle(
@@ -212,19 +230,53 @@ class Wifi:
         return rank(aps)
 
     def profiles(self):
-        """Map each visible SSID to its saved Windows profile name."""
+        """Map the SSID of every saved network to its Windows profile name.
+
+        A single failed or incomplete answer never forgets a network: it has to be
+        missing twice, at least 10 seconds apart.
+        """
+        with self.lock:
+            try:
+                names = self.profile_names()
+            except WifiError:
+                if not self.saved:
+                    raise
+                names = list(self.saved)
+            for name in names:
+                self.absent.pop(name, None)
+                if name not in self.saved:
+                    try:
+                        self.saved[name] = profile_ssids(self.profile_xml(name))
+                    except (WifiError, ET.ParseError, ValueError):
+                        pass  # try again at the next read
+            for name in set(self.saved) - set(names):
+                if time.time() - self.absent.setdefault(name, time.time()) >= 10:
+                    del self.saved[name], self.absent[name]
+            found = {}
+            for name in names + [n for n in self.saved if n not in names]:
+                for ssid in self.saved.get(name, ()):
+                    found.setdefault(ssid, name)
+            return found
+
+    def profile_names(self):
         ptr = C.c_void_p()
-        self.check(self.api.WlanGetAvailableNetworkList(
-            self.handle, C.byref(self.guid), 0, None, C.byref(ptr)))
-        found = {}
+        self.check(self.api.WlanGetProfileList(
+            self.handle, C.byref(self.guid), None, C.byref(ptr)))
         try:
-            for i in range(U32.from_address(ptr.value).value):
-                n = Network.from_address(ptr.value + 8 + i * C.sizeof(Network))
-                if wide(n.profile):
-                    found[bytes(n.ssid.raw[:min(n.ssid.length, 32)])] = wide(n.profile)
+            return [wide(Profile.from_address(ptr.value + 8 + i * C.sizeof(Profile)).name)
+                    for i in range(U32.from_address(ptr.value).value)]
         finally:
             self.api.WlanFreeMemory(ptr)
-        return found
+
+    def profile_xml(self, name):
+        """The profile's settings. Windows leaves the password encrypted."""
+        ptr = C.c_void_p()
+        self.check(self.api.WlanGetProfile(
+            self.handle, C.byref(self.guid), name, None, C.byref(ptr), None, None))
+        try:
+            return C.wstring_at(ptr.value)
+        finally:
+            self.api.WlanFreeMemory(ptr)
 
     def current(self):
         """BSSID of the access point in use, or None."""
@@ -285,6 +337,37 @@ def patient_speed_test(megabytes):
             time.sleep(2)
 
 
+def watched_speed_test(wifi, bssid, megabytes):
+    """Speed test that only counts if we stay on this router from start to finish."""
+    moved, done = threading.Event(), threading.Event()
+
+    def look():
+        if wifi.current() != bssid:
+            moved.set()
+
+    def watch():
+        while not done.wait(1):
+            look()
+
+    look()
+    if moved.is_set():
+        raise RouterChanged()
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        speed = patient_speed_test(megabytes)
+    except Exception:
+        look()
+        if moved.is_set():
+            raise RouterChanged() from None
+        raise
+    finally:
+        done.set()
+    look()
+    if moved.is_set():
+        raise RouterChanged()
+    return speed
+
+
 class Pinger:
     """Pings through the Windows ICMP API, so the display language doesn't matter."""
     INTERNET = "1.1.1.1"
@@ -333,7 +416,7 @@ def diagnose(samples):
 
 
 # ----------------------------------------------------------------------- window
-VERSION = "1.0"
+VERSION = "1.0.1"
 AUTHOR = "Numan Jafar"
 LINKEDIN = "https://www.linkedin.com/in/numan-jafar/"
 GITHUB = "https://github.com/NumanJafar0"
@@ -534,6 +617,7 @@ class Window(QMainWindow):
         self.signals.scanned.connect(self.on_background_scan)
         self.missed = {}  # BSSID -> how many full scans in a row did not see it
         self.scanning, self.jobs = False, 0
+        self.chosen, self.offered = None, False  # BSSID of the selected router
         self.setWindowTitle("Wi-Fi Picker")
         self.setWindowIcon(QIcon(resource("wifi_picker.ico")))
         room = QApplication.primaryScreen().availableGeometry().width()
@@ -627,7 +711,7 @@ class Window(QMainWindow):
             side_flag = Qt.AlignmentFlag.AlignRight if right else Qt.AlignmentFlag.AlignLeft
             self.table.horizontalHeaderItem(i).setTextAlignment(
                 side_flag | Qt.AlignmentFlag.AlignVCenter)
-        self.table.itemSelectionChanged.connect(self.draw_inspector)
+        self.table.itemSelectionChanged.connect(self.choose)
         self.table.cellDoubleClicked.connect(lambda *_: self.connect_selected())
         col.addWidget(self.table, 1)
         foot = QHBoxLayout()
@@ -699,7 +783,7 @@ class Window(QMainWindow):
         col.addLayout(grid)
         self.connect_button = self.button("Connect", self.connect_selected, True)
         self.rename_button = self.button(
-            "Rename", lambda: self.rename(self.selected()["bssid"]))
+            "Rename", lambda: self.rename(self.chosen))
         col.addWidget(self.connect_button)
         col.addWidget(self.rename_button)
         col.addStretch()
@@ -718,8 +802,13 @@ class Window(QMainWindow):
         return "%s (%s)" % (self.name(ap), bssid) if ap else bssid
 
     def selected(self):
+        """The router the user chose. Kept by BSSID, because rows move."""
+        return self.aps.get(self.chosen)
+
+    def choose(self):
         rows = self.table.selectionModel().selectedRows()
-        return rows[0].data(Qt.ItemDataRole.UserRole) if rows else None
+        self.chosen = rows[0].data(Qt.ItemDataRole.UserRole)["bssid"] if rows else None
+        self.draw_inspector()
 
     def others(self):
         """Routers of saved networks, without the connected one."""
@@ -857,7 +946,6 @@ class Window(QMainWindow):
     def draw(self):
         self.draw_filters()
         self.draw_card()
-        keep = self.selected()
         rule = self.filters.currentItem().data(Qt.ItemDataRole.UserRole)
         find = self.search.text().strip().lower()
         aps = [a for a in self.others()
@@ -880,8 +968,12 @@ class Window(QMainWindow):
                 self.table.setItem(i, j, item)
         self.table.clearSelection()
         ids = [a["bssid"] for a in aps]
-        if ids:
-            self.table.selectRow(ids.index(keep["bssid"]) if keep and keep["bssid"] in ids else 0)
+        if ids and not self.offered:  # suggest the first router once, when the app opens
+            self.chosen, self.offered = ids[0], True
+        if self.chosen in ids:
+            self.table.selectRow(ids.index(self.chosen))
+        else:
+            self.chosen = None  # it disappeared, and only the user may choose another
         self.table.blockSignals(False)
         self.table.horizontalScrollBar().setValue(sideways)
         self.heading.setText("Other routers on your saved networks (%d)" % len(aps))
@@ -920,8 +1012,10 @@ class Window(QMainWindow):
         self.rename_button.setEnabled(bool(ap))
         if not ap:
             self.title.setText("No router selected")
-            self.subtitle.setText("Only networks saved in Windows appear here. To add one, "
-                                  "join it once from the Windows Wi-Fi list, then press Scan.")
+            self.subtitle.setText(
+                "Select a router in the list." if self.table.rowCount() else
+                "Only networks saved in Windows appear here. To add one, "
+                "join it once from the Windows Wi-Fi list, then press Scan.")
             for w in self.facts.values():
                 w.setText("–")
             return
@@ -1089,8 +1183,9 @@ class Window(QMainWindow):
         self.run("Scanning...", self.wifi.scan, done)
 
     def connect_selected(self):
-        if self.selected():
-            self.connect_to(self.selected())
+        ap = self.selected()
+        if ap:
+            self.connect_to(ap)
 
     def go_back(self):
         self.connect_to(self.aps[self.moved_from])
@@ -1142,7 +1237,8 @@ class Window(QMainWindow):
             self.speeds[bssid] = speed
             self.draw()
             self.say("%s: %.1f Mbps download." % (self.called(bssid), speed))
-        self.run("Testing speed (uses up to 25 MB)...", lambda: patient_speed_test(25), done)
+        self.run("Testing speed (uses up to 25 MB)...",
+                 lambda: watched_speed_test(self.wifi, bssid, 25), done)
 
     def test_best(self):
         aps = [a for a in self.aps.values() if a["profile"]]
@@ -1166,17 +1262,20 @@ class Window(QMainWindow):
         start = self.aps.get(self.now)
 
         def work():
-            results = {}
+            results, moved = {}, 0
             for i, ap in enumerate(best, 1):
                 self.signals.progress.emit("Testing %d of %d: %s..." % (
                     i, len(best), self.called(ap["bssid"])), None)
                 try:
                     if self.wifi.connect(ap) != ap["bssid"]:
                         continue
-                    results[ap["bssid"]] = patient_speed_test(10)
+                    results[ap["bssid"]] = watched_speed_test(self.wifi, ap["bssid"], 10)
                     self.signals.progress.emit(
                         "Tested %d of %d." % (i, len(best)),
                         (ap["bssid"], results[ap["bssid"]]))
+                except RouterChanged as err:
+                    moved += 1
+                    self.signals.progress.emit(str(err), None)
                 except WifiError:
                     continue
             if results:
@@ -1186,13 +1285,22 @@ class Window(QMainWindow):
                 target = start
             if target and target["profile"]:
                 self.wifi.connect(target)
-            return results
+            return results, moved
 
-        def done(results):
+        def done(result):
+            results, moved = result
+            note = (" Windows switched routers during %d of the tests, so those results "
+                    "were not saved." % moved) if moved else ""
             if results:
                 top = max(results, key=results.get)
-                self.say("Fastest: %s at %.1f Mbps. Tested %d of %d routers." % (
-                    self.called(top), results[top], len(results), len(best)))
+                text = "Fastest: %s at %.1f Mbps. Tested %d of %d routers." % (
+                    self.called(top), results[top], len(results), len(best))
+                if self.now != top:
+                    text += (" But you are on %s." % self.called(self.now) if self.now
+                             else " But you are not connected now.")
+                self.say(text + note)
+            elif moved:
+                self.say("No router could be measured." + note)
             else:
                 self.say("None of the routers could be tested. The network may need you "
                          "to sign in from a browser.")

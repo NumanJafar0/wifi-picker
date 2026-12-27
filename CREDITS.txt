@@ -1,4 +1,4 @@
-Wi-Fi Picker 1.0
+Wi-Fi Picker 1.0.1
 
 Shows every router on your saved Wi-Fi networks and connects you to the
 exact one you choose.
